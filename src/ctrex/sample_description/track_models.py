@@ -36,6 +36,8 @@ class TrackModel(tt.OptimModule):
     is left abstract here and implemented by subclasses (KnownTrack, StaticTrack and its
     LinearTrack/PiecewiseLinearTrack/NurbsTrack descendants).
     """
+    pore_snap = True  # False: forward() renders tracks where they are, without snapping them into the pore mask
+
     def __init__(self, dims, device, vol_shape, learning_rate = None, pore_mask = None,
                  mask_confines = True, **kwargs):
         super().__init__(None)
@@ -230,7 +232,7 @@ class StaticTrack(TrackModel):
         confining into the pore mask if one is set and active."""
         offsets = self.control_points[:]  # .unsqueeze(1) - choosing to unsqueeze from the start  # (N_particles, 1, 3)
         tracks = offsets.to(track_time.device) + track_time.view(1,-1,1) * 0
-        if self.pore_mask is not None and self.mask_confines:  # confine particles
+        if self.pore_mask is not None and self.mask_confines and self.pore_snap:  # confine particles
             tracks = self.pore_mask.move_coords_to_pore(tracks)
         return tracks  # (N_particles, N_theta, 3)
 
@@ -281,7 +283,7 @@ class LinearTrack(StaticTrack):
         track_params = self.control_points
         centers_xyz_0, centers_xyz_1 = track_params[:,:1], track_params[:,1:2]  # todo: move_coords_to_pore?
         tracks = centers_xyz_0 + track_time.view(1,-1,1) * (centers_xyz_1 - centers_xyz_0)
-        if self.pore_mask is not None:  # confine particles
+        if self.pore_mask is not None and self.pore_snap:  # confine particles
             tracks = self.pore_mask.move_coords_to_pore(tracks)
         return tracks  # (num_particles, num_sampled_projections, 3)
 
@@ -377,7 +379,7 @@ class PiecewiseLinearTrack(StaticTrack):
         displacement = end_points - start_points
         tracks = start_points + t_rescaled_broadcast * displacement
 
-        if self.pore_mask is not None:  # confine particles
+        if self.pore_mask is not None and self.pore_snap:  # confine particles
             tracks = self.pore_mask.move_coords_to_pore(tracks)
         return tracks  # (num_particles, num_sampled_projections, 3)
 
@@ -496,7 +498,7 @@ class NurbsTrack(LinearTrack):
         time_points = (track_time * (self.time_bounds[1] - self.time_bounds[0]) + self.time_bounds[0])
         time_points = time_points.expand(num_tracks, -1)
         tracks = self.nurbs_track(track_time, self.control_points, self.knot_vector, time_points)[...,:self.dims]  # xyz
-        if self.pore_mask is not None:  # confine particles
+        if self.pore_mask is not None and self.pore_snap:  # confine particles
             tracks = self.pore_mask.move_coords_to_pore(tracks)
         return tracks
 

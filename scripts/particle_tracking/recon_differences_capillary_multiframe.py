@@ -9,7 +9,6 @@ previous frame used to initialise the next (extrapolated by their velocity).
 
 import collections
 import os
-import sys
 
 import numpy as np
 import tifffile
@@ -35,7 +34,7 @@ save_projections = True
 save_results = True
 
 # ---------------------------------------------------------------------------
-# Data root - change this if CTracksSubmissionData is moved or mounted under a
+# Data root - change this if Data\Published\CTracks paper1 (Zenodo) is moved or mounted under a
 # different drive/path (e.g. moving to a new PC).
 # ---------------------------------------------------------------------------
 DATA_ROOT = "J:\\"
@@ -52,7 +51,7 @@ SCAN_GEOMETRY = dict(
     vertical_centre=474.911,
     horizontal_centre=180,
     tilt=0,
-    mask_file=os.path.join(DATA_ROOT, r'CTracksSubmissionData\Processed results\Experimental\Capillary\segmentation.tif'),
+    mask_file=os.path.join(DATA_ROOT, r'Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Capillary\segmentation.tif'),
 )
 # ROI selection kept as the pre-existing manual list-index toggle: swap the trailing
 # index to pick a different predefined ROI option.
@@ -85,41 +84,44 @@ DATASETS = {
     "60nlmin": dict(
         recon_name="recon_60nlmin",
         scan_fmt='60nlmin_%s.tif',
-        scan_folder_full=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Raw data\Experimental\Capillary\60nlmin"),
+        scan_folder_full=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Raw data\Experimental\Capillary\60nlmin"),
         velocity_max=(5, 5, 10),
         flow_line_projections=list(range(60, 120)) + list(range(470, 550)),
         centre_of_rotation=179.62,
         total_scan_rotations=40,
-        scan_folder_base=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Capillary\60nlmin"),
+        scan_folder_base=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Capillary\60nlmin"),
         projection_averaging=1,
-        scan_folder_ref=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Capillary\60nlmin\background_projections"),
+        scan_folder_ref=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Capillary\60nlmin\background_projections"),
     ),
     "180nlmin": dict(
         recon_name="recon_180nlmin",
         scan_fmt='180nlmin_%s.tif',
-        scan_folder_full=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Raw data\Experimental\Capillary\180nlmin"),
+        scan_folder_full=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Raw data\Experimental\Capillary\180nlmin"),
         velocity_max=(5, 5, 24),
         flow_line_projections=list(range(45, 130)) + list(range(430, 580)),
         centre_of_rotation=179.12,
         total_scan_rotations=40,
-        scan_folder_base=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Capillary\180nlmin"),
+        scan_folder_base=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Capillary\180nlmin"),
         projection_averaging=1,
-        scan_folder_ref=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Capillary\180nlmin\background_projections"),
+        scan_folder_ref=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Capillary\180nlmin\background_projections"),
     ),
     "1ulmin": dict(
         recon_name="recon_1ulmin",
         scan_fmt='1ulmin_%s.tif',
-        scan_folder_full=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Raw data\Experimental\Capillary\1ulmin"),
+        scan_folder_full=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Raw data\Experimental\Capillary\1ulmin"),
         velocity_max=(5, 5, 120),
         flow_line_projections=list(range(45, 130)) + list(range(430, 580)),
         centre_of_rotation=178.44,
         total_scan_rotations=20,
-        scan_folder_base=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Capillary\1ulmin"),
+        scan_folder_base=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Capillary\1ulmin"),
         projection_averaging=1,
-        scan_folder_ref=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Capillary\1ulmin\background_projections"),
+        scan_folder_ref=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Capillary\1ulmin\background_projections"),
     ),
 }
 ACTIVE_DATASET = "180nlmin"
+OUTPUT_FOLDER = None   # None: the dataset's scan_folder_base
+SEED = None            # numpy and torch seed; None: unseeded
+FRAMES = None          # (first, stop): reconstruct frames first to stop - 1; None: all frames
 
 # ---------------------------------------------------------------------------
 # Particle initialisation parameters
@@ -173,6 +175,11 @@ total_scan_rotations = cfg["total_scan_rotations"]
 scan_folder_base = cfg["scan_folder_base"]
 projection_averaging = cfg["projection_averaging"]
 scan_folder_ref = cfg["scan_folder_ref"]
+
+scan_folder_base = OUTPUT_FOLDER or scan_folder_base
+if SEED is not None:
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
 
 # ---------------------------------------------------------------------------
 # Sinogram parameters passed to the CT reconstruction (built from SCAN_GEOMETRY /
@@ -292,8 +299,9 @@ def main():
          ('noise', CTNoise(background_type="gaussian"))  # noise values estimated later
          ]))
     pore_mask.init_pore_mask([component_particles])
+    pore_mask.slim()
 
-    recon_rot_range = range(0, total_scan_rotations)
+    recon_rot_range = range(*FRAMES) if FRAMES else range(0, total_scan_rotations)
     for i in recon_rot_range:
         print(f"Tracking frame {i}")
         sinogram_dyn = dl.CTDatasetOnDisk((scan_folder_dyn, scan_fmt),
@@ -358,6 +366,9 @@ def main():
         ct_sample_recon.to(device)  # PL moves back to cpu after iteration
 
         print("Center of rotation:", ct_sample_recon.trajectory.centre_of_rotation)
+        print(f"frame {i}: particles {len(ct_sample_recon.projectors.particles.track_model.control_points)}, "
+              f"GPU allocated {torch.cuda.memory_allocated() / 2**30:.1f} GB, peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB, "
+              f"reserved {torch.cuda.memory_reserved() / 2**30:.1f} GB", flush=True)
         print("Saving result trajectories and projections")
 
         if save_results:

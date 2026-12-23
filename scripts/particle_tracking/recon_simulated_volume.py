@@ -10,6 +10,7 @@ writes out a reconstructed attenuation volume tiff for each.
 
 import collections
 import os
+import sys
 import numpy as np
 import torch
 
@@ -21,7 +22,7 @@ from ctrex.projectors import *
 from ctrex.optimization.reconstruction import CTReconstruction, get_trainer, get_logger, run_trainer
 
 # ---------------------------------------------------------------------------
-# Data root - change this if CTracksSubmissionData is moved or mounted under a
+# Data root - change this if Data\Published\CTracks paper1 (Zenodo) is moved or mounted under a
 # different drive/path (e.g. moving to a new PC).
 # ---------------------------------------------------------------------------
 DATA_ROOT = "J:\\"
@@ -32,10 +33,10 @@ DATA_ROOT = "J:\\"
 # ---------------------------------------------------------------------------
 SOURCES = {
     "porevisco_27Xfaster": dict(
-        # proj_rot*/proj_recon_rot* inputs live under CTracksSubmissionData's saved_projections\
+        # proj_rot*/proj_recon_rot* inputs live under the Zenodo copy's saved_projections\
         # folder; the reconstructions\ output folder lives separately under rdl_results\ (see
         # recon_folder below), not nested under scan_base.
-        scan_base=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Simulated\saved_projections"),
+        scan_base=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Simulated\saved_projections"),
         proj_fmt="proj_rot",
     ),
 }
@@ -44,7 +45,12 @@ source_cfg = SOURCES[ACTIVE_SOURCE]
 scan_base = source_cfg["scan_base"]
 proj_fmt = source_cfg["proj_fmt"]
 
-recon_folder = os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Simulated\rdl_results\reconstructions2")
+recon_folder = os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Simulated\rdl_results\reconstructions2")
+
+# command line (optional): recon_simulated_volume.py <folder holding proj_rot<i>> <output folder> <frames>
+if len(sys.argv) > 2:
+    scan_base, recon_folder = os.path.join(sys.argv[1], ""), sys.argv[2]
+
 
 # ---------------------------------------------------------------------------
 # Sinogram / acquisition geometry
@@ -82,7 +88,7 @@ VOLUME_ATTENUATION_RANGE = (-0.6, 4.2)
 # ---------------------------------------------------------------------------
 # Training / run parameters
 # ---------------------------------------------------------------------------
-TOTAL_FRAMES = 15
+TOTAL_FRAMES = int(sys.argv[3]) if len(sys.argv) > 3 else 15
 TRAINING_PARAMS = dict(
     iterations=1,  # single-shot SIRT-style reconstruction, no need for multiple passes
     # Also used as the volume's shape-model "learning_rate" (see reconstruct_frame): that field

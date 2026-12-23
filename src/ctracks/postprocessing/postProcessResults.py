@@ -12,9 +12,12 @@ class ParticlePostProcess(Callback):
     """
 
     def __init__(self, edge_range = 0, att_removal_fraction = 0, thin_removal_fraction = 0, thin_rad_thresh = None,
-                 vel_cluster_range = 0, vel_difference_threshold = 1, vel_min_neighbours = 3):
+                 vel_cluster_range = 0, vel_difference_threshold = 1, vel_min_neighbours = 3, edge_depth = None):
+        """`edge_depth` (vox, None = off): prune only particles more than this deep in grain
+        (`PoreMaskFunctions.find_deep_detections`) instead of any point in grain (`edge_range`)."""
         super().__init__()
         self.edge_range = edge_range
+        self.edge_depth = edge_depth
         self.att_removal_fraction = att_removal_fraction
         self.thin_removal_fraction = thin_removal_fraction
         self.thin_rad_thresh = thin_rad_thresh
@@ -29,9 +32,14 @@ class ParticlePostProcess(Callback):
         particles = ct_recon.ct_sample.projectors.particles.sample_component
         pore_mask = ct_recon.ct_sample.projectors.particles.sample_component.track_model.pore_mask
 
-        edge_particles = pore_mask.find_edge_detections(particles.track_model.control_points, self.edge_range)
+        with torch.no_grad():
+            if self.edge_depth is not None:
+                edge_particles = pore_mask.find_deep_detections(particles.track_model.control_points, self.edge_depth)
+            else:
+                edge_particles = pore_mask.find_edge_detections(particles.track_model.control_points, self.edge_range)
+        n_before = particles.num_particles
         particles.remove_particles(edge_particles)
-        print(f"Removed {edge_particles.sum().item()} edge detections.")
+        print(f"Removed {edge_particles.sum().item()} edge detections of {n_before}.")
 
         if self.att_removal_fraction > 0:
             remove_dark_particles(particles, fraction = self.att_removal_fraction)

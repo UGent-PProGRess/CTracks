@@ -1,538 +1,675 @@
-"""Validate CTracks/TrackPy particle tracking against a simulated ground truth: match detections
-to ground-truth tracks, compute precision/recall/error statistics, and render the paper's
-comparison plots.
+"""Simulated benchmark: the simulation numbers of Sec. III B and IV B, Table S1 and SI S4, S7, S9 and S11, and
+Figs 9-11 and S3-S6.
+
+Run this file directly; RUN_STEPS selects the steps:
+    main_run     the run of the paper against RDL. Writes numbers.txt and all figures. (1 min)
+    extra_runs   ablation, robustness and repeated runs. Writes extra_runs.txt. (5 min)
+Everything is written to PAPER_RESULTS_DIR/analyse_simulation and the numbers are also printed. The input folders are
+set below.
+
+Velocities are net displacements over one rotation (voxels/frame). A rotation is one frame.
 """
 import os
+import sys
 
-import pandas as pd
+_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+sys.path[:0] = [_REPO, os.path.join(_REPO, "src")]
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")  # the analysis runs on the CPU
+
 import numpy as np
+import pandas as pd
+import tifffile
 import matplotlib.pyplot as plt
-from scripts.particle_tracking.data_analysis.analysis_functions import plot_velocity_distributions_general, \
-    plot_normalized_step_lines, find_matches, calc_stats, plot_abs_velocity_errors, plot_angle_err, \
-    plot_velocity_err_dist, load_ctrack_files
-from scripts.particle_tracking.data_analysis.vis3D.plot_3d_vectors import plot_single
+from matplotlib.lines import Line2D
+from scipy.ndimage import map_coordinates
+from scipy.spatial import cKDTree
+from scipy.special import erfc
+
+from scripts.particle_tracking.data_analysis.analysis_functions import ZENODO_DIR, PAPER_RESULTS_DIR, \
+    first_existing, write_lines, save_figure, load_gt_rotations, load_gt_ids, straight_tracks, match_tracks_curve, \
+    test_endpoints, logistic_recall, fit_recall, angle_between, plot_abs_velocity_errors, plot_angle_err
+
+# ============================================================================
+# Settings
+# ============================================================================
+RUN_STEPS = [   # comment out the steps that should not run
+    "main_run",     # numbers and figures of the paper's run (1 min)
+    "extra_runs",   # Table S1, repeated runs, confidence interval of the v50 ratio (5 min)
+]
+
+# --- Data ---
+SIM_DIR = first_existing(os.path.join(ZENODO_DIR, r"Simulation v2\Processed results\Simulated"),
+                         os.path.join(ZENODO_DIR, r"Processed results\Simulated"))
+GROUND_TRUTH = os.path.join(SIM_DIR, "ground_truth_rotations.npz")
+RDL_CSV = os.path.join(SIM_DIR, "rdl_results", "simulated_cleantest__velocityPoints.csv")
+RDL_TRAJECTORIES_CSV = os.path.join(SIM_DIR, "rdl_results", "simulated_cleantest__trajectories.csv")
+CFD_DIR = os.path.join(ZENODO_DIR, r"Raw data\Simulation\fields")
+EXTRA_RUNS_DIR = os.path.join(SIM_DIR, "extra_runs")
+OUT_DIR = os.path.join(PAPER_RESULTS_DIR, "analyse_simulation")
+
+# --- Scoring ---
+ROTATIONS = range(1, 15)        # rotation 0 starts without propagated particles and is not scored
+NUM_TIMES = 851                 # projections per rotation, the times at which the true positions are given
+TOLERANCE = 1.73                # one voxel diagonal
+SIMULATED_Z = (20.0, 480.0)     # axial range of the simulated particles; tracks outside it do not count for precision
+MIN_PATH_LENGTH = 0.5           # particles that move less (voxels) are left out of the recall by linearity
+NEAR_MISS = 5.0                 # false tracks with a mean distance below this to a true path are near misses (voxels)
+MIN_TRUE = 10                   # recall bins (1 voxel/frame wide) with fewer true particles are left out
+MIN_RECONSTRUCTED = 20          # precision bins with fewer reconstructed tracks are left out
+BULTREYS_2022_VELOCITY = 0.62   # interstitial velocity of Bultreys et al. (2022), voxels/frame
+
+
+def erf_recall(v, r0, v50, w):
+    """Recall curve with the shape of an error function, as an alternative to `logistic_recall`."""
+    return r0 * 0.5 * erfc((v - v50) / (np.sqrt(2) * w))
+
+
+# --- Fits of the recall curve. Bins below `fit_above` are left out; MAIN_FIT is the one of the paper (Fig. 9) ---
+FIT_VARIANTS = {
+    "bins above 1 voxel/frame": dict(fit_above=1),
+    "all bins": dict(),
+    "fixed asymptote": dict(fix_asymptote=True),
+    "least squares": dict(least_squares=True),
+    "error function": dict(model=erf_recall),
+}
+MAIN_FIT = "bins above 1 voxel/frame"
+PLATEAU = {"CTracks": (1, 12), "RDL": (0, 2)}   # velocities over which the recall is averaged for the asymptote
+NUM_RESAMPLES = 200                             # per CTracks run and fit variant
+
+# --- Extra runs (recon_simulated_linear.py with other SIM_ARMS or seeds) ---
+TABLE_S1_RUNS = {
+    "repeat_seed4_0": "CTracks", "full_no_insert": "no particle insertion", "full_no_propagate": "no propagation",
+    "full_no_shake": "no perturbation", "full_true_shape": "fixed attenuation",
+    "full_bg_tmin": "minimum background, with residue", "full_bg_tmin_noise": "minimum background, particle-free",
+    "full_mismatch": "different generation settings", "full_matrix": "porous matrix"}
+COR_TRIAL_RUNS = {"trial_mismatch_corfit": "fitted", "trial_mismatch_fixcor": "not fitted"}
+REPEATS = ["repeat_seed4_0", "repeat_seed5_1", "repeat_seed6_2", "repeat_seed5_1_n2000", "repeat_seed6_2_n3000"]
+NUM_MERGED = 3                  # the first three repeats are used for the merged result and the confidence interval
+
+VELOCITY_BANDS = ((0, 2), (2, 5), (5, 10), (10, 15), (15, 25), (25, 40))
+
+# --- Figures ---
+COLOURS = {"CTracks": "blue", "RDL": "red"}
+MARKERS = {"CTracks": "D", "RDL": "o"}
+FIGURE_STYLE = {"font.size": 10, "axes.spines.top": False, "axes.spines.right": False}
+MAX_PLOT_VELOCITY = 45
+TOLERANCE_SHADES = {1.0: {"RDL": "#ffb0a0", "CTracks": "#9cc3ff"}, 1.73: {"RDL": "#ff0000", "CTracks": "#0000ff"},
+                    2.5: {"RDL": "#8b0000", "CTracks": "#00005c"}}      # tolerances of Fig. S5
+PRECISION_BINS = np.array([0, 2, 4, 6, 8, 10, 15, 20, 25, 30, 35, 40, 45.0])               # Fig. S6
+DEVIATION_BINS = np.array([0, .05, .1, .2, .3, .4, .6, .8, 1.2])                           # Fig. S4
 
 
 # ============================================================================
-# User-adjustable configuration
+# Loading and scoring
 # ============================================================================
 
-# --- Acquisition parameters (simulated ground truth) ----------------------------
-ACQUISITION_PARAMS = {
-    "proj_per_frame": 851,  # simulated sub-steps per recon frame
-    "num_frames": 15,
-    "start_frame": 1,
-}
-ACQUISITION_PARAMS["end_frame"] = ACQUISITION_PARAMS["num_frames"]
+def load_ctracks(folder, rotations=ROTATIONS):
+    """CTracks tracks per rotation, (N, NUM_TIMES, 3), from the control points in params_rot<i>.npy."""
+    tracks = []
+    for i in rotations:
+        result = np.load(os.path.join(folder, "ctracks_trajectories", f"params_rot{i}.npy"), allow_pickle=True).item()
+        points = result["reconstruction"][0].astype(np.float64)
+        tracks.append(straight_tracks(points[:, 0], points[:, -1], NUM_TIMES))
+    return tracks
 
-# File type for this script's own 2D (matplotlib) figures - "png" or "svg".
-# Does not affect the 3D pyvista vector plots (*_vector_plot.png), which are always png.
-FIGURE_EXT = "png"
 
-# --- Data root - change this if CTracksSubmissionData is moved or mounted under a
-# different drive/path (e.g. moving to a new PC). ---------------------------------
-DATA_ROOT = "J:\\"
+def load_rdl(rotations=ROTATIONS):
+    """RDL tracks per rotation, (N, NUM_TIMES, 3), from the mean position and displacement of each detection."""
+    table = pd.read_csv(RDL_CSV).iloc[1:]   # the first row is a placeholder of zeros
+    tracks = []
+    for i in rotations:
+        rows = table[table.frame == i]
+        position, velocity = rows[["x", "y", "z"]].to_numpy(float), rows[["vx", "vy", "vz"]].to_numpy(float)
+        tracks.append(straight_tracks(position - velocity / 2, position + velocity / 2, NUM_TIMES))
+    return tracks
 
-# --- Per-simulation datasets (pick one) --------------------------------------------------
-_POREVISCO_BASEFOLDER = os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Simulated")
 
-DATASETS = {
-    "porevisco_27x": dict(
-        basefolder=_POREVISCO_BASEFOLDER,
-        ctracks_dir=os.path.join(_POREVISCO_BASEFOLDER, "ctracks_trajectories"),
-        velocity_file=os.path.join(_POREVISCO_BASEFOLDER, "rdl_results", "simulated_27x__velocityPoints.csv"),
-        mask_file=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Raw data\Simulation\fields\mask.tif"),
-        savefolder=os.path.join(_POREVISCO_BASEFOLDER, "analysis_results"),
-    ),
-}
-ACTIVE_DATASET = "porevisco_27x"
-cfg = DATASETS[ACTIVE_DATASET]
-basefolder = cfg['basefolder']
-ctracks_dir = cfg['ctracks_dir']
-velocity_file = cfg['velocity_file']
-mask_file = cfg['mask_file']
-savefolder = cfg['savefolder']
+def match_endpoints(true_tracks, tracks, tolerance):
+    """The matching rule of the first submission: the summed distance between the start and end points, with each true
+    path approximated by a straight line through its mean position."""
+    centre, half = true_tracks.mean(axis=1), net_velocity(true_tracks) / 2
+    return test_endpoints(straight_tracks(centre - half, centre + half, 2), tracks, tolerance)[2]
 
-os.makedirs(savefolder, exist_ok=True)
 
-# --- Matching / analysis parameters ---------------------------------------------------------
-MAX_VELOCITY = 60  # x-axis cap (vox/frame) for the recall-vs-velocity plot
-VELOCITY_FIELD_RANGE = (3, 25)  # unused by the current script flow; kept for parity with the original config
-PLOT_TITLE = "27X"  # unused by the current script flow; kept for parity with the original config
-EXPOSURE_TIME_MS = 35.25  # unused by the current script flow; kept for parity with the original config
+def net_velocity(tracks):
+    return tracks[:, -1] - tracks[:, 0]
 
-DIST_TOL = 1.73  # particle-matching distance tolerance (voxels)
-VELOCITY_DIST_NUM_BINS = 20
-VELOCITY_HIST_BINS = 70
-RECALL_THRESHOLD_PCT = 20  # recall percentage used to find the detection-rate velocity cutoff
-ERROR_CI_PERCENTILE = 90
-LINEARITY_MIN_PATH_LENGTH = 0.5
-CONTINUITY_VELOCITY_MAX = 10  # vox/frame cap used when analysing frame-to-frame detection continuity
 
-# --- 3D vector plot styling -----------------------------------------------------------------
-DEFAULT_PLOT_PARAMS = {
-    "scale": 1,
-    "down_sample_factor": 4,
-    "crop_bounds": None,
-    "arrow_lim": (0.5, 1),
-    "plot_grains": True,
-    "show_arrowhead": True,
-    "surface_transparency": 0.2,
-    "clim": (1, 20),
-    "velocity_split": 5,
-    "plot_low": True,
-    "interactive": False,
-}
-CAM_PARAMS = {
-    "azimuth": 90,
-    "elevation": 15,
-    "focal_shift": [-50, 0, -30],
-    "zoom": 1.4,
-}
-CBAR_PARAMS = {
-    "title": "Velocity magnitude\n(vox/scan)",
-    "height": 0.35,
-    "vertical": True,
-    "position_x": 0.05,
-    "position_y": 0.35,
-    "n_labels": 3,
-    "fmt": "%.0f",
-    "title_font_size": 26,
-    "label_font_size": 26,
-    "font_family": "arial",
-}
+def linearity(tracks):
+    """End-to-end distance divided by path length (1 for a particle at rest), and the path length."""
+    path = np.linalg.norm(np.diff(tracks, axis=1), axis=2).sum(axis=1)
+    return np.where(path > 0, np.linalg.norm(net_velocity(tracks), axis=1) / np.where(path > 0, path, 1), 1.0), path
 
-plt.rcParams['font.size'] = 18
+
+class Score:
+    """The tracks of all rotations matched one-to-one to the true tracks. True and reconstructed tracks are numbered
+    over all rotations.
+
+    found       per true track: matched by a reconstructed track
+    correct     per reconstructed track: matches a true track
+    counted     per reconstructed track: counts for precision (inside SIMULATED_Z halfway the rotation, or correct)
+    true_index, index   the matched pairs
+    """
+
+    def __init__(self, true_tracks, tracks, tolerance=TOLERANCE, match=match_tracks_curve):
+        pairs = [match(g, r, tolerance=tolerance) for g, r in zip(true_tracks, tracks)]
+        true_start = np.cumsum([0] + [len(g) for g in true_tracks])
+        start = np.cumsum([0] + [len(r) for r in tracks])
+        self.true_index = np.concatenate([g + n for (g, _), n in zip(pairs, true_start)])
+        self.index = np.concatenate([r + n for (_, r), n in zip(pairs, start)])
+        self.found = np.zeros(true_start[-1], bool)
+        self.found[self.true_index] = True
+        self.correct = np.zeros(start[-1], bool)
+        self.correct[self.index] = True
+        mid_z = np.concatenate([r[:, r.shape[1] // 2, 2] for r in tracks])
+        self.counted = self.correct | ((mid_z >= SIMULATED_Z[0]) & (mid_z <= SIMULATED_Z[1]))
+
+        self.true_velocity = np.concatenate([net_velocity(g) for g in true_tracks])
+        self.true_speed = np.linalg.norm(self.true_velocity, axis=1)
+        self.velocity = np.concatenate([net_velocity(r) for r in tracks])
+        self.speed = np.linalg.norm(self.velocity, axis=1)
+
+    def recall(self, select=slice(None)):
+        return self.found[select].mean()
+
+    def precision(self, select=True):
+        return self.correct[self.counted & select].mean()
+
+    def fit(self, select=slice(None)):
+        """(r0, v50, w) of the recall curve."""
+        return fit_variant(*recall_counts(self.true_speed[select], self.found[select]), MAIN_FIT)
+
+    def summary(self):
+        """Recall, precision, F1 and v50, the columns of Table S1."""
+        r, p = self.recall(), self.precision()
+        return f"recall {r:.3f}, precision {p:.3f}, F1 {2 * r * p / (r + p):.3f}, v50 {self.fit()[1]:.1f}"
+
+
+def in_band(values, low, high):
+    return (values >= low) & (values < high)
+
+
+def by_band(values, bands, text):
+    """"low-high: text(selection)" for every band of `values`."""
+    return ", ".join(f"{low:g}-{high:g}: {text(in_band(values, low, high))}" for low, high in bands)
 
 
 # ============================================================================
-# Implementation
+# Recall curve
 # ============================================================================
 
-def plot_detectability_vs_linearity(tracks, detected, min_path_length=0.0, savefile = "linearity.svg"):
-    """Plot detection recall and mean velocity as a function of ground-truth track linearity.
-
-    `tracks` has shape (N particles, F frames, M control points, 3). `detected` is a list of
-    length F containing, for each frame, the ground-truth indices that were matched/detected.
-    Tracks with total path length below `min_path_length` are excluded.
-    """
-    N, F, M, _ = tracks.shape
-
-    # 1. Build and flatten the detection mask
-    is_detected = np.zeros((N, F), dtype=bool)
-    for f, indices in enumerate(detected):
-        if len(indices) > 0:
-            is_detected[indices, f] = True
-    detected_flat = is_detected.reshape(-1)
-
-    # 2. Flatten the tracks array and calculate Kinematics
-    tracks_flat = tracks.reshape(N * F, M, 3)
-
-    start_points = tracks_flat[:, 0, :]
-    end_points = tracks_flat[:, -1, :]
-    end_to_end_distance = np.linalg.norm(end_points - start_points, axis=1)
-
-    step_vectors = np.diff(tracks_flat, axis=1)
-    step_lengths = np.linalg.norm(step_vectors, axis=2)
-    total_path_length = np.sum(step_lengths, axis=1)
-    mean_velocity = np.mean(step_lengths, axis=1) * M
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        linearity = end_to_end_distance / total_path_length
-        linearity = np.where(total_path_length == 0, 1.0, linearity)
-
-    # 3. Filter by minimum path length
-    valid_mask = total_path_length >= min_path_length
-    linearity = linearity[valid_mask]
-    detected_flat = detected_flat[valid_mask]
-    mean_velocity = mean_velocity[valid_mask]
-
-    if len(linearity) == 0:
-        print(f"No tracks found with a total path length >= {min_path_length}")
-        return
-    # 4. Bin data
-    bins = np.linspace(0, 1, 41) # 40 bins from 0 to 1
-    hist_total, _ = np.histogram(linearity, bins=bins)
-    hist_detected, _ = np.histogram(linearity[detected_flat], bins=bins)
-
-    # Calculate fraction safely
-    with np.errstate(divide='ignore', invalid='ignore'):
-        fraction_detected = np.where(hist_total > 0, hist_detected / hist_total, np.nan)
-
-    # Mean velocity per linearity bin
-    hist_velocity_sum, _ = np.histogram(linearity, bins=bins, weights=mean_velocity)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        bin_mean_velocity = np.where(hist_total > 0, hist_velocity_sum / hist_total, np.nan)
-
-    # Setup the plot
-    fig, ax = plt.subplots(figsize=(8, 6), dpi=300)
-
-    # Primary Y-Axis: Fraction Detected (Blue)
-    color_detected = '#1f77b4' # Standard clean blue
-    ax.stairs(fraction_detected * 100, bins, color=color_detected, linewidth=2, baseline=None)
-    ax.set_xlabel('Linearity (Displacement / Path length)')
-    ax.set_ylabel('Recall (%)', color=color_detected)
-    ax.set_ylim(0, 70) # Adjusted from your snippet to ensure full 0-100% view
-
-    # Secondary Y-Axis: Mean Velocity (Orange/Red)
-    ax2 = ax.twinx()
-    color_velocity = '#ff7f0e' # Standard clean orange to contrast blue
-    ax2.stairs(bin_mean_velocity, bins, color=color_velocity, linewidth=2, baseline=None)
-    ax2.set_ylabel('Mean particle velocity\n(vox/frame)', color=color_velocity)
-    ax2.set_ylim(0, 60)
-
-    # Axis Limits (Shared X-axis limits apply to both automatically)
-    ax.set_xlim(1.0, 0.8)  # Inverted X-axis limits
-    x_ticks = [0.8, 0.85, 0.9, 0.95, 1.0]
-    ax.set_xticks(x_ticks)
-    ax.set_xticklabels(['0.8', '0.85', '0.9', '0.95', '1.0'])
-
-    ax.tick_params(axis='x', pad=12)
-
-    plt.tight_layout()
-    plt.savefig(savefile)
-    plt.show()
-
-
-def plot_detection_continuity(N, F, detected, velocity_max = None, velocities = None):
-    """
-    Calculates frame-to-frame conditional detection probabilities
-    and plots the Markov transition matrix alongside tracklet survival.
-
-    Parameters:
-    - N: int, Total number of ground truth particles
-    - F: int, Total number of frames
-    - detected: list of length F containing 1D ndarrays of detected indices
-    """
-    velocities = np.linalg.norm(velocities, axis=-1)
-    if velocity_max is not None and velocities is not None:
-        global_valid_mask = np.ones(N, dtype=bool)
-        for f in range(F):
-            global_valid_mask &= (np.asarray(velocities[f]) <= velocity_max)
-
-        # Get the new total of allowed particles
-        N_allowed = np.sum(global_valid_mask)
-
-        # Create a mapping from the old particle IDs to the new compressed IDs
-        # e.g., if valid IDs are [0, 2, 5], they become [0, 1, 2]
-        old_to_new_id = {old_id: new_id for new_id, old_id in enumerate(np.where(global_valid_mask)[0])}
-    else:
-        N_allowed = N
-        old_to_new_id = None
-    is_detected = np.zeros((N_allowed, F), dtype=bool)
-
-    for f, indices in enumerate(detected):
-        if len(indices) > 0:
-            if old_to_new_id is not None:
-                # Only keep indices that survived the global velocity filter
-                valid_indices = [idx for idx in indices if idx in old_to_new_id]
-                # Map them to their new row positions in the smaller matrix
-                mapped_indices = [old_to_new_id[idx] for idx in valid_indices]
-
-                if mapped_indices:
-                    is_detected[mapped_indices, f] = True
-            else:
-                is_detected[indices, f] = True
-
-    # 2. Calculate Markov Transition Probabilities
-    # Compare state at time t to state at time t+1
-    current_state = is_detected[:, :-1]
-    next_state = is_detected[:, 1:]
-
-    # Count the raw transitions
-    D_to_D = np.sum((current_state == True) & (next_state == True))
-    D_to_M = np.sum((current_state == True) & (next_state == False))
-    M_to_D = np.sum((current_state == False) & (next_state == True))
-    M_to_M = np.sum((current_state == False) & (next_state == False))
-
-    # Calculate conditional probabilities (rows sum to 1.0)
-    # P(Next | Current)
-    P_D_given_D = D_to_D / (D_to_D + D_to_M) if (D_to_D + D_to_M) > 0 else 0
-    P_M_given_D = D_to_M / (D_to_D + D_to_M) if (D_to_D + D_to_M) > 0 else 0
-    P_D_given_M = M_to_D / (M_to_D + M_to_M) if (M_to_D + M_to_M) > 0 else 0
-    P_M_given_M = M_to_M / (M_to_D + M_to_M) if (M_to_D + M_to_M) > 0 else 0
-
-    transition_matrix = np.array([
-        [P_D_given_D, P_M_given_D],
-        [P_D_given_M, P_M_given_M]
-    ])
-
-    # 3. Calculate Continuous Run-Lengths (Tracklet Lengths)
-    # Pad with False at the start and end of the F dimension to cleanly catch borders
-    padded = np.pad(is_detected, ((0, 0), (1, 1)), mode='constant', constant_values=False)
-    # np.diff finds the edges: +1 means changed to True, -1 means changed to False
-    diffs = np.diff(padded.astype(int), axis=1)
-
-    starts = np.where(diffs == 1)
-    ends = np.where(diffs == -1)
-    # The length of each continuous streak of True values
-    run_lengths = ends[1] - starts[1]
-
-    if len(run_lengths) == 0:
-        print("No continuous tracks found.")
-        return None, None
-
-    max_run = np.max(run_lengths)
-
-    # 4. Publication-Ready Plotting
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5), dpi=300)
-
-    # --- Panel A: Transition Probability Matrix Heatmap ---
-    cax = ax1.matshow(transition_matrix, cmap='Blues', vmin=0, vmax=1)
-
-    # Overlay the text values
-    for i in range(2):
-        for j in range(2):
-            text_color = "white" if transition_matrix[i, j] > 0.5 else "black"
-            ax1.text(j, i, f"{transition_matrix[i, j]:.3f}",
-                     ha="center", va="center", color=text_color, fontsize=14, weight='bold')
-
-    ax1.set_title('Frame-to-Frame Transition Matrix', fontsize=14, pad=15)
-    ax1.set_xticks([0, 1])
-    ax1.set_yticks([0, 1])
-    ax1.set_xticklabels(['Detected (t+1)', 'Missed (t+1)'], fontsize=12)
-    ax1.set_yticklabels(['Detected (t)', 'Missed (t)'], fontsize=12)
-    ax1.tick_params(axis='both', which='both', length=0)  # Hide ticks for cleaner matrix
-
-    # --- Panel B: Tracklet Survival Curve (Reverse Cumulative) ---
-    # Bins from 1 to max_run + 1
-    bins = np.arange(1, max_run + 2)
-
-    # cumulative=-1 plots P(X >= x), log=True shows the exponential decay characteristic of tracking fragmentation
-    ax2.hist(run_lengths, bins=bins, cumulative=-1, density=True,
-             histtype='step', color='black', linewidth=2)
-
-    ax2.set_title('Tracklet Survival Curve', fontsize=14)
-    ax2.set_xlabel('Continuous Detection Streak (Frames)', fontsize=13)
-    ax2.set_ylabel('Probability of Streak $\geq$ X', fontsize=13)
-    ax2.set_yscale('log')
-
-    # Clean up aesthetics
-    ax2.tick_params(axis='both', which='major', labelsize=11, direction='in', length=6, width=1.5)
-    ax2.tick_params(axis='both', which='minor', direction='in', length=3, width=1)
-    ax2.spines['top'].set_visible(False)
-    ax2.spines['right'].set_visible(False)
-    ax2.spines['left'].set_linewidth(1.5)
-    ax2.spines['bottom'].set_linewidth(1.5)
-
-    plt.tight_layout()
-    plt.show()
-
-def load_groundtruth(proj_per_frame = 850, num_frames = 7, start_frame = 1):
-    """Load the simulated ground-truth tracks and derive per-frame positions/velocities.
-
-    Ground truth is stored as `proj_per_frame` simulated sub-steps per frame; positions and
-    velocities are averaged over each frame's sub-steps.
-
-    Returns:
-        gt_tracks_frames: (num_frames - start_frame, N, 3) per-frame mean position.
-        gt_vel_frames: (num_frames - start_frame, N, 3) per-frame mean velocity.
-        gt_tracks: (N, num_frames - start_frame, proj_per_frame, 3) full-resolution tracks.
-    """
-    gt_tracks = np.load(os.path.join(basefolder, "ground_truth_tracks.npy"), allow_pickle=True)  # N,851*7,3
-    gt_vel = np.gradient(gt_tracks, 1 / proj_per_frame, axis=1, edge_order=1)
-    gt_tracks = gt_tracks.reshape(-1, num_frames, proj_per_frame, 3) #N,7,851,3
-    gt_tracks_frames = gt_tracks.mean(axis=2)  # N,7,3
-    gt_vel_frames = gt_vel.reshape(-1, num_frames, proj_per_frame, 3).mean(axis=2)  # N,7,3
-
-    gt_tracks_frames = np.swapaxes(gt_tracks_frames, 0, 1) #7,N,3
-    gt_vel_frames = np.swapaxes(gt_vel_frames, 0, 1) #7,N,3
-
-    return gt_tracks_frames[start_frame:], gt_vel_frames[start_frame:], gt_tracks[:,start_frame:,:,:]
-
-def load_ctracks(start_frame = 1, end_frame=7):
-    """Load per-frame CTracks reconstruction files and reduce each to a position and velocity.
-
-    Thin wrapper around the shared `load_ctrack_files` loader (see `analysis_functions.py`), which
-    implements the same scan-file -> position/velocity reduction used by the other analyse_*.py scripts.
-
-    Returns:
-        (ctrack_pos_analysis, ctrack_vel_analysis): per-frame lists of position/velocity arrays;
-        the number of particles N can differ per frame.
-    """
-    files = [os.path.join(ctracks_dir, f"params_rot{i}.npy") for i in range(start_frame, end_frame)]
-    ctrack_pos_analysis, ctrack_vel_analysis, _, _, _, _ = load_ctrack_files(files)
-    return ctrack_pos_analysis, ctrack_vel_analysis #6,<N>,3 - N changes per frame
-
-def load_trackpy(start_frame = 1, end_frame=7):
-    """Load per-frame TrackPy/RDL detections from the results CSV.
-
-    Returns:
-        (trackpy_pos_analysis, trackpy_vel_analysis): per-frame lists of position/velocity arrays.
-    """
-    tp_data = pd.read_csv(velocity_file)  # dataframe particle, frame, z,y,x,vz,vy,vx,velMags
-    trackpy_pos_analysis, trackpy_vel_analysis = [], []
-    for frame in range(start_frame, end_frame):
-        trackpy_analysis = tp_data[tp_data['frame'] == frame]
-        trackpy_pos_analysis.append(trackpy_analysis[['x', 'y', 'z']].values)
-        trackpy_vel_analysis.append(trackpy_analysis[['vx', 'vy', 'vz']].values)
-    return trackpy_pos_analysis, trackpy_vel_analysis #6,<N>,3
-
-
-def make_and_save_dataframe(positions, velocities, savefile):
-    """Flatten per-frame position/velocity arrays into a single frame-0 dataframe and save as CSV."""
-    def standardize(data):
-        """Concatenate a (possibly ragged) list/tuple of arrays into one (M, 3) array."""
-        if not isinstance(data, (list, tuple)):
-            data = [data]
-        # Reshape each piece individually to handle ragged arrays, then stack
-        return np.concatenate([np.asarray(chunk).reshape(-1, 3) for chunk in data], axis=0)
-
-    # --- 1. Standardize Inputs ---
-    pos_flat = standardize(positions)
-    vel_flat = standardize(velocities)
-
-    combined_data = np.hstack((pos_flat, vel_flat))
-    df = pd.DataFrame(combined_data, columns=['x', 'y', 'z', 'vx', 'vy', 'vz'])
-    df.insert(0, 'frame', 0)
-    df.to_csv(savefile, index=False)
-
-
-def load_all_tracks():
-    """Load ground-truth, CTracks, and TrackPy tracks for the active dataset.
-
-    Returns:
-        gt_pos, gt_vel, gt_alltracks, ctracks_pos, ctracks_vel, trackpy_pos, trackpy_vel.
-        Each of gt_pos/gt_vel/ctracks_pos/ctracks_vel/trackpy_pos/trackpy_vel is a per-frame list
-        (particle count can differ per frame for CTracks/TrackPy); gt_alltracks has shape
-        (N, frames, sub-steps, 3).
-    """
-    gt_pos, gt_vel, gt_alltracks = load_groundtruth(start_frame=ACQUISITION_PARAMS['start_frame'],
-                                                     proj_per_frame=ACQUISITION_PARAMS['proj_per_frame'],
-                                                     num_frames=ACQUISITION_PARAMS['num_frames'])  # gt_alltracks shape N,7,851,3
-    ctracks_pos, ctracks_vel = load_ctracks(start_frame=ACQUISITION_PARAMS['start_frame'],
-                                            end_frame=ACQUISITION_PARAMS['end_frame'])
-    trackpy_pos, trackpy_vel = load_trackpy(start_frame=ACQUISITION_PARAMS['start_frame'],
-                                            end_frame=ACQUISITION_PARAMS['end_frame'])
-    return gt_pos, gt_vel, gt_alltracks, ctracks_pos, ctracks_vel, trackpy_pos, trackpy_vel
-
-
-def plot_velocity_distribution_comparison(gt_vel, ctracks_vel, trackpy_vel):
-    """Plot combined velocity-magnitude distributions for ground truth, CTracks, and TrackPy.
-
-    Returns:
-        (n_particles_list, velocities_list_mag): total detected-particle counts and velocity
-        magnitude arrays, each ordered [ground truth, CTracks, TrackPy].
-    """
-    velocities_list = [
-        np.concatenate(gt_vel, axis=0),
-        np.concatenate(ctracks_vel, axis=0),
-        np.concatenate(trackpy_vel, axis=0),
-    ]
-    velocities_list_mag = [np.linalg.norm(velocities_list[i], axis=1) for i in range(3)]
-    n_particles_list = [len(velocities_list_mag[i]) for i in range(3)]
-
-    plot_velocity_distributions_general(velocities_list, ['Ground truth', 'CTracks', 'RDL'], num_bins=VELOCITY_DIST_NUM_BINS,
-                                        save_file=os.path.join(savefolder, f"velocity_distribution.{FIGURE_EXT}"),
-                                        colors = ['green', 'blue', 'red'], log_y = True)
-
-    return n_particles_list, velocities_list_mag
-
-
-def match_and_compute_detection_stats(gt_pos, gt_vel, ctracks_pos, ctracks_vel, trackpy_pos, trackpy_vel, n_particles_list):
-    """Match ground-truth tracks to CTracks/TrackPy detections and print precision/recall/F1.
-
-    Returns a dict of the matched ground-truth/reconstructed positions, velocities, velocity
-    magnitudes, and per-frame match indices for both CTracks and TrackPy.
-    """
-    (gt_ctracks_true_pos, gt_ctracks_true_vel, gt_ctracks_match_indices), (ctracks_true_pos, ctracks_true_vel, ctracks_match_indices) = \
-        find_matches(gt_pos, gt_vel, ctracks_pos, ctracks_vel, tolerance=DIST_TOL) #shape 6*N,3
-    (gt_trackpy_true_pos, gt_trackpy_true_vel, gt_trackpy_match_indices), (trackpy_true_pos, trackpy_true_vel, trackpy_match_indices) = \
-        find_matches(gt_pos, gt_vel, trackpy_pos, trackpy_vel, tolerance=DIST_TOL) #shape 6*N,3
-
-    # magnitudes of true detections
-    gt_ctracks_true_vel_mag = np.linalg.norm(gt_ctracks_true_vel, axis=-1)
-    gt_trackpy_true_vel_mag = np.linalg.norm(gt_trackpy_true_vel, axis=-1)
-    ctracks_true_vel_mag = np.linalg.norm(ctracks_true_vel, axis=-1)
-    trackpy_true_vel_mag = np.linalg.norm(trackpy_true_vel, axis=-1)
-
-    # detection rates - TP, FP, F1
-    ctracks_stats = calc_stats(ctracks_true_pos.shape[0], n_particles_list[0], n_particles_list[1])
-    trackpy_stats = calc_stats(trackpy_true_pos.shape[0], n_particles_list[0], n_particles_list[2])
-    print(f"CTracks precision: {ctracks_stats[0]:.1%}\tRecall:{ctracks_stats[1]:.1%}\tF1:{ctracks_stats[2]:.1%}")
-    print(f"TrackPy precision: {trackpy_stats[0]:.1%}\tRecall:{trackpy_stats[1]:.1%}\tF1:{trackpy_stats[2]:.1%}")
-
-    return dict(
-        gt_ctracks_true_pos=gt_ctracks_true_pos, gt_ctracks_true_vel=gt_ctracks_true_vel,
-        gt_ctracks_match_indices=gt_ctracks_match_indices,
-        ctracks_true_pos=ctracks_true_pos, ctracks_true_vel=ctracks_true_vel, ctracks_match_indices=ctracks_match_indices,
-        gt_trackpy_true_pos=gt_trackpy_true_pos, gt_trackpy_true_vel=gt_trackpy_true_vel,
-        gt_trackpy_match_indices=gt_trackpy_match_indices,
-        trackpy_true_pos=trackpy_true_pos, trackpy_true_vel=trackpy_true_vel, trackpy_match_indices=trackpy_match_indices,
-        gt_ctracks_true_vel_mag=gt_ctracks_true_vel_mag, gt_trackpy_true_vel_mag=gt_trackpy_true_vel_mag,
-        ctracks_true_vel_mag=ctracks_true_vel_mag, trackpy_true_vel_mag=trackpy_true_vel_mag,
-    )
-
-
-def plot_detection_and_error_analysis(velocities_list_mag, matches):
-    """Plot detection-recall-vs-velocity, absolute/percentage velocity error, and angle error comparisons."""
-    plot_normalized_step_lines(velocities_list_mag[0], matches['ctracks_true_vel_mag'], matches['trackpy_true_vel_mag'],
-                               xlabel = "Velocity magnitude (vox/frame)",
-                               log = True, bins=VELOCITY_HIST_BINS, normalize=False,
-                               filename = os.path.join(savefolder, f"velocity_histogram.{FIGURE_EXT}"), max_velocity=MAX_VELOCITY,
-                               data2_label="RDL", threshold_pct=RECALL_THRESHOLD_PCT, plot_recall=True)
-
-    # velocity errors - median with confidence interval
-    abs_err_ctracks = matches['ctracks_true_vel_mag'] - matches['gt_ctracks_true_vel_mag']
-    print("Median CTracks error:", np.median(abs_err_ctracks))
-    print(f"{ERROR_CI_PERCENTILE}% confidence", np.percentile(abs_err_ctracks, ERROR_CI_PERCENTILE))
-
-    # absolute velocity error vs magnitude, with relative-error fan lines
-    plot_abs_velocity_errors((matches['gt_ctracks_true_vel_mag'], matches['ctracks_true_vel_mag']),
-                                      (matches['gt_trackpy_true_vel_mag'], matches['trackpy_true_vel_mag']),
-                                      save_file = os.path.join(savefolder, f"abs_velocity_error.{FIGURE_EXT}"),
-                             plot_trackpy=True, ax = None)
-
-    # velocity error angle vs magnitude (normalised: err max = arcsin(2*DIST_TOL/v))
-    plot_angle_err((matches['gt_ctracks_true_vel'], matches['ctracks_true_vel']),
-                    (matches['gt_trackpy_true_vel'], matches['trackpy_true_vel']),
-                    os.path.join(savefolder, f"error_angle.{FIGURE_EXT}"), normalise = True, plot_trackpy = True, ax = None)
-
-    # velocity error percent distribution
-    plot_velocity_err_dist((matches['gt_ctracks_true_vel_mag'], matches['ctracks_true_vel_mag']),
-                    (matches['gt_trackpy_true_vel_mag'], matches['trackpy_true_vel_mag']),
-                           use_percentage=True, plot_trackpy=True, savefile = os.path.join(savefolder, f"abs_velocity_error_dist.{FIGURE_EXT}"))
-
-
-def plot_linearity_and_continuity_analysis(gt_alltracks, matches, gt_vel):
-    """Plot CTracks detectability vs. track linearity, and frame-to-frame detection continuity."""
-    plot_detectability_vs_linearity(gt_alltracks, matches['gt_ctracks_match_indices'],
-                                    min_path_length=LINEARITY_MIN_PATH_LENGTH,
-                                    savefile = os.path.join(savefolder, f"linearity_detectability.{FIGURE_EXT}"))
-
-    # TODO filter to low velocities and linear tracks only
-    plot_detection_continuity(gt_alltracks.shape[0], gt_alltracks.shape[1], matches['gt_ctracks_match_indices'],
-                              velocity_max = CONTINUITY_VELOCITY_MAX, velocities = gt_vel)
-
-
-def save_and_plot_vector_csvs(gt_pos, gt_vel, matches):
-    """Export ground-truth/CTracks/TrackPy true-positive tracks to CSV and render 3D vector plots."""
-    savefiles = ['ground_truth', 'ctracks', 'trackpy']
-    plot_data = [
-        [gt_pos, gt_vel],
-        [matches['ctracks_true_pos'], matches['ctracks_true_vel']],
-        [matches['trackpy_true_pos'], matches['trackpy_true_vel']],
-    ]
-    for i in range(3): #TODO find good crop
-        df_file = os.path.join(savefolder,savefiles[i]+"_plotting_vectors.csv")
-        make_and_save_dataframe(*plot_data[i],df_file)
-        save_file = os.path.join(savefolder,savefiles[i] + "_vector_plot.png")
-        plot_single(mask_file, df_file, save_file = save_file, cam_params = CAM_PARAMS, cbar_params=CBAR_PARAMS, **DEFAULT_PLOT_PARAMS)
-
-    # TODO: plot ground truth vectors, colored by whether they were detected
-    # TODO: plot interpolated ctracks/trackpy/gt fields - difference images?
-
-
-def main():
-    """Validate CTracks/TrackPy against simulated ground truth: matching, error stats, and visualizations."""
-    gt_pos, gt_vel, gt_alltracks, ctracks_pos, ctracks_vel, trackpy_pos, trackpy_vel = load_all_tracks()
-    n_particles_list, velocities_list_mag = plot_velocity_distribution_comparison(gt_vel, ctracks_vel, trackpy_vel)
-    matches = match_and_compute_detection_stats(gt_pos, gt_vel, ctracks_pos, ctracks_vel, trackpy_pos, trackpy_vel,
-                                                n_particles_list)
-    plot_detection_and_error_analysis(velocities_list_mag, matches)
-    plot_linearity_and_continuity_analysis(gt_alltracks, matches, gt_vel)
-    save_and_plot_vector_csvs(gt_pos, gt_vel, matches)
-
+def recall_counts(true_speed, found):
+    """Per velocity bin of 1 voxel/frame with at least MIN_TRUE true tracks: centre, true tracks, found tracks."""
+    edges = np.arange(np.ceil(true_speed.max()) + 1)
+    n_true, _ = np.histogram(true_speed, edges)
+    n_found, _ = np.histogram(true_speed[found], edges)
+    keep = n_true >= MIN_TRUE
+    return (edges[:-1] + 0.5)[keep], n_true[keep], n_found[keep]
+
+
+def plateau_recall(v, n_true, n_found, method):
+    keep = in_band(v, *PLATEAU[method])
+    return n_found[keep].sum() / n_true[keep].sum()
+
+
+def fit_variant(v, n_true, n_found, variant, method=None):
+    """(r0, v50, w) of one of the FIT_VARIANTS. `method` gives the plateau for the fixed asymptote."""
+    options = dict(FIT_VARIANTS[variant])
+    keep = v > options.pop("fit_above", 0)
+    if options.pop("fix_asymptote", False):
+        options["asymptote"] = plateau_recall(v, n_true, n_found, method)
+    return fit_recall(v[keep], n_true[keep], n_found[keep], **options)
+
+
+def velocity_at_recall(params, variant, level):
+    """Velocity at which a fitted curve drops below a fixed recall, NaN if it never reaches it."""
+    v = np.linspace(0, 100, 20001)
+    recall = FIT_VARIANTS[variant].get("model", logistic_recall)(v, *params)
+    return v[np.argmax(recall < level)] if recall[0] >= level else np.nan
+
+
+def equivalent_width(v, n_true, n_found, method):
+    """Area under the recall curve divided by its plateau (voxels/frame)."""
+    return (n_found / n_true).sum() / plateau_recall(v, n_true, n_found, method)
+
+
+def detection_limit_ratios(ctracks_runs, rdl):
+    """CTracks / RDL ratio of v50 and of other definitions of the detection limit (SI S11), and the 95% interval of the
+    v50 ratio: for every CTracks run and fit variant, the detections in each bin are resampled for both methods and
+    both curves are fitted again."""
+    rng = np.random.default_rng(1)
+    v, n_true, n_rdl = recall_counts(rdl.true_speed, rdl.found)
+    rdl_fits = {variant: fit_variant(v, n_true, n_rdl, variant, "RDL") for variant in FIT_VARIANTS}
+    lines, resampled, at_20 = [], [], []
+    for run, score in ctracks_runs.items():
+        _, _, n_ct = recall_counts(score.true_speed, score.found)
+        ratios = {}
+        for variant in FIT_VARIANTS:
+            fit = fit_variant(v, n_true, n_ct, variant, "CTracks")
+            ratios[variant] = fit[1] / rdl_fits[variant][1]
+            at_20.append(velocity_at_recall(fit, variant, 0.2) / velocity_at_recall(rdl_fits[variant], variant, 0.2))
+            for _ in range(NUM_RESAMPLES):
+                ct, rd = (fit_variant(v, n_true, rng.binomial(n_true, n / n_true), variant, method)
+                          for n, method in ((n_ct, "CTracks"), (n_rdl, "RDL")))
+                resampled.append(ct[1] / rd[1])
+        width = equivalent_width(v, n_true, n_ct, "CTracks") / equivalent_width(v, n_true, n_rdl, "RDL")
+        lines.append(f"  {run}: " + ", ".join(f"{name} {x:.2f}" for name, x in ratios.items()) +
+                     f"; area under the curve / plateau {width:.2f}")
+    low, high = np.percentile(resampled, [2.5, 97.5])
+    return (["v50 ratio CTracks / RDL per fit variant"] + lines +
+            [f"  95% interval {low:.2f}-{high:.2f}",
+             f"  ratio at 20% recall, all runs and variants: {min(at_20):.2f}-{max(at_20):.2f}"])
+
+
+# ============================================================================
+# Numbers of the main run
+# ============================================================================
+
+def detection_numbers(scores, true_tracks, tracks):
+    """Recall, precision and detection limit (Sec. IV B, Table S1, SI S9, S11)."""
+    lines = [f"True tracks: {len(scores['RDL'].found)}, {len(scores['RDL'].found) / len(ROTATIONS):.0f} per rotation; "
+             f"mean flow-direction velocity {-scores['RDL'].true_velocity[:, 2].mean():.2f}"]
+    fixed_recall = {}
+    for method, s in scores.items():
+        fit = s.fit()
+        v50_all = fit_variant(*recall_counts(s.true_speed, s.found), "all bins")[1]
+        fixed_recall[method] = np.array([velocity_at_recall(fit, MAIN_FIT, level) for level in (0.2, 0.5, 0.8)])
+        lines += [f"{method}: {s.summary()}; asymptote {fit[0]:.3f}, v50 with the 0-1 bin {v50_all:.1f}",
+                  "  velocity at 20 / 50 / 80% recall: " + " / ".join(f"{x:.1f}" for x in fixed_recall[method])]
+    ratio = lambda s: s["CTracks"].fit()[1] / s["RDL"].fit()[1]
+    old_rule = {m: Score(true_tracks, tracks[m], match=match_endpoints) for m in tracks}
+    lines += [f"v50 ratio {ratio(scores):.2f}; at 20 / 50% recall " +
+              " / ".join(f"{x:.2f}" for x in (fixed_recall["CTracks"] / fixed_recall["RDL"])[:2]) +
+              f"; v50 ratio with the matching rule of the first submission {ratio(old_rule):.2f}"]
+
+    s = scores["CTracks"]
+    axial = np.abs(s.true_velocity[:, 2]) / np.maximum(s.true_speed, 1e-9)
+    lines.append(f"CTracks v50 for particles moving mainly along the rotation axis {s.fit(axial >= 0.9)[1]:.1f}, "
+                 f"mainly in the plane {s.fit(axial <= 0.5)[1]:.1f}")
+    return lines
+
+
+def velocity_error_numbers(scores):
+    """Velocity and angular errors of the matched tracks (Figs 10 and S3)."""
+    bands = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 6), (6, 10), (10, 15), (15, 20), (20, 25), (25, 30)]
+    lines = []
+    for method, s in scores.items():
+        v_true, v = s.true_velocity[s.true_index], s.velocity[s.index]
+        speed, error = s.true_speed[s.true_index], np.abs(s.speed[s.index] - s.true_speed[s.true_index])
+        angle = angle_between(v_true, v)
+        lines += [f"{method} velocity error: median {np.median(error):.2f}, 90th percentile {np.percentile(error, 90):.2f}, "
+                  f"median below 6 voxels/frame {np.median(error[speed < 6]):.2f}",
+                  "  true velocity: tracks, median error, median relative error, median angular error"]
+        for low, high in bands:
+            k = in_band(speed, low, high)
+            if k.sum() >= MIN_RECONSTRUCTED:
+                lines.append(f"  {low}-{high}: {k.sum()}, {np.median(error[k]):.2f}, "
+                             f"{100 * np.median(error[k] / np.maximum(speed[k], 1e-9)):.1f}%, {np.nanmedian(angle[k]):.1f} deg")
+    # error of one in-plane component, averaged over all directions in the plane, against the axial component
+    s = scores["CTracks"]
+    error = s.velocity[s.index] - s.true_velocity[s.true_index]
+    error = error[in_band(s.true_speed[s.true_index], 5, 25)]
+    phi = np.radians(np.arange(0, 180, 5))
+    in_plane = np.median(np.abs(error[:, :1] * np.cos(phi) + error[:, 1:2] * np.sin(phi)))
+    axial = np.median(np.abs(error[:, 2]))
+    lines.append(f"CTracks velocity error per component at 5-25 voxels/frame: in-plane {in_plane:.3f}, axial {axial:.3f}, "
+                 f"ratio {in_plane / axial:.2f}")
+    return lines
+
+
+def persistence_numbers(score, true_tracks):
+    """Is a particle slower than 10 voxels/frame that is found (missed) also found (missed) in the next rotation?"""
+    rotation = np.repeat(np.arange(len(true_tracks)), [len(g) for g in true_tracks])
+    table = pd.DataFrame(dict(particle=np.concatenate(load_gt_ids(GROUND_TRUTH, ROTATIONS)), rotation=rotation,
+                              found=score.found))[score.true_speed < 10]
+    following = table.assign(rotation=table.rotation - 1)
+    pairs = table.merge(following, on=["particle", "rotation"], suffixes=("", "_next"))
+    stays_found = pairs.found_next[pairs.found].mean()
+    stays_missed = 1 - pairs.found_next[~pairs.found].mean()
+    return [f"CTracks below 10 voxels/frame: found again after found {stays_found:.3f}, missed again after missed "
+            f"{stays_missed:.3f}"]
+
+
+def recall_by_condition_numbers(score, true_tracks):
+    """CTracks recall by linearity (Sec. IV B), at the edges of the field of view (SI S7) and by particle density
+    (SI S11)."""
+    everything = np.concatenate(true_tracks)
+    linear, path = linearity(everything)
+    moving = path >= MIN_PATH_LENGTH
+    z = everything[..., 2]   # outside the field of view, the true positions are held at z = 20 or 480
+    entering, leaving = (z > SIMULATED_Z[1] - 0.5).sum(axis=1) > 5, (z < SIMULATED_Z[0] + 0.5).sum(axis=1) > 5
+    edge = entering | leaving
+    neighbour, same_rows = [], []
+    for g in true_tracks:
+        middle = g[:, NUM_TIMES // 2]
+        neighbour.append(cKDTree(middle).query(middle, k=2)[0][:, 1])
+        same_rows.append((np.abs(middle[:, None, 2] - middle[None, :, 2]) <= 3).sum(axis=1) - 1)
+    neighbour, same_rows = np.concatenate(neighbour), np.concatenate(same_rows)
+    few, many = np.percentile(same_rows, [20, 80])
+    recall = score.recall
+    return ["CTracks recall by linearity: " + by_band(
+                linear, ((0, 0.9), (0.9, 0.95), (0.95, 0.975), (0.975, 1.01)), lambda k: f"{recall(k & moving):.2f}"),
+            f"CTracks recall entering {recall(entering):.2f}, leaving {recall(leaving):.2f}, others {recall(~edge):.2f}; "
+            f"entering or leaving: {100 * edge.mean():.1f}% of the tracks",
+            f"Median nearest-neighbour distance {np.median(neighbour):.1f} voxels; CTracks recall without a neighbour "
+            f"within 30 voxels {recall(neighbour >= 30):.2f}, with one within 10 voxels {recall(neighbour < 10):.2f}",
+            f"CTracks recall of the fifth sharing the fewest detector rows {recall(same_rows <= few):.2f}, the most "
+            f"{recall(same_rows >= many):.2f}"]
+
+
+def interstitial_velocity_numbers(true_tracks):
+    """Interstitial velocity of the simulated flow (Sec. III B): the mean axial CFD velocity in the pores, converted from
+    m/s to voxels/frame by a least-squares fit to the true velocities at the particle positions."""
+    pores = tifffile.imread(os.path.join(CFD_DIR, "mask.tif")) > 0
+    cfd_vz = tifffile.imread(os.path.join(CFD_DIR, "Uz.tif")).astype(np.float32)
+    tracks = np.concatenate(true_tracks)
+    times = slice(25, NUM_TIMES - 25, 50)
+    vz = (np.gradient(tracks[..., 2], axis=1) * NUM_TIMES)[:, times].ravel()
+    zyx = tracks[:, times].reshape(-1, 3).T[::-1]
+    inside = map_coordinates(pores.astype(np.float32), zyx, order=0) > 0.5
+    cfd_at_particles = map_coordinates(cfd_vz, zyx, order=1)[inside]
+    scale = np.sum(vz[inside] * cfd_at_particles) / np.sum(cfd_at_particles ** 2)
+    rows = slice(*(int(z) for z in SIMULATED_Z))
+    velocity = abs(scale * cfd_vz[rows][pores[rows]].mean())
+    return [f"Interstitial velocity of the simulated flow {velocity:.1f}, {velocity / BULTREYS_2022_VELOCITY:.0f}x "
+            f"Bultreys et al. (2022)"]
+
+
+# ============================================================================
+# Figures of the main run (the functions return the numbers behind them, if any)
+# ============================================================================
+
+def draw_fit(ax, score, colour, marker, **style):
+    """Draw the fitted recall curve with a marker at v50, and return v50."""
+    r0, v50, w = score.fit()
+    v = np.linspace(1, MAX_PLOT_VELOCITY, 500)
+    ax.plot(v, 100 * logistic_recall(v, r0, v50, w), color=colour, lw=2, zorder=2, **style)
+    ax.plot(v50, 100 * r0 / 2, marker, color=colour, ms=7, mec="k", mew=0.6, zorder=5)
+    return v50
+
+
+def legend_by_method(ax, handles):
+    """Legend with one column per method, headed by its name. `handles` holds the entries of each method."""
+    columns = [h for method, entries in handles.items() for h in [Line2D([], [], ls="none", label=method), *entries]]
+    for text in ax.legend(handles=columns, ncol=len(handles), frameon=False, fontsize=9, loc="upper right").get_texts():
+        if text.get_text() in handles:
+            text.set_fontweight("bold")
+
+
+def recall_figure(scores):
+    """Fig. 9: recall per velocity bin with its binomial standard error, and the fitted curves."""
+    with plt.rc_context(FIGURE_STYLE):
+        fig, ax = plt.subplots(figsize=(6, 4.2), constrained_layout=True)
+        handles = []
+        for method, score in scores.items():
+            colour = COLOURS[method]
+            v, n_true, n_found = recall_counts(score.true_speed, score.found)
+            recall = n_found / n_true
+            error = np.sqrt(recall * (1 - recall) / n_true)
+            for bins, face in ((v > 1, colour), (v < 1, "white")):   # open marker: bin left out of the fit
+                ax.errorbar(v[bins], 100 * recall[bins], yerr=100 * error[bins], fmt="o", ms=4, mfc=face, mec="k",
+                            mew=0.5, color=colour, elinewidth=0.8, zorder=4)
+            v50 = draw_fit(ax, score, colour, "D", alpha=0.5)
+            handles.append(Line2D([], [], color=colour, lw=2, alpha=0.5, label=f"{method}: $v_{{50}}$ = {v50:.1f}"))
+        ax.set(xlim=(0, MAX_PLOT_VELOCITY), ylim=(0, 80), xlabel="Velocity magnitude (voxels/frame)", ylabel="Recall (%)")
+        ax.legend(handles=handles, frameon=False, fontsize=9)
+        save_figure(fig, OUT_DIR, "fig9_recall")
+
+
+def linearity_figure(score, true_tracks):
+    """Fig. 11: CTracks recall and median velocity along the path against the linearity of the true track."""
+    linear, path = linearity(np.concatenate(true_tracks))
+    moving = path >= MIN_PATH_LENGTH
+    linear, path, found = linear[moving], path[moving], score.found[moving]
+    edges = np.linspace(0, 1, 41)
+    n_true, _ = np.histogram(linear, edges)
+    n_found, _ = np.histogram(linear[found], edges)
+    recall = np.divide(n_found, n_true, out=np.full(len(n_true), np.nan), where=n_true > 0)
+    in_bin = np.clip(np.digitize(linear, edges) - 1, 0, len(n_true) - 1)
+    velocity = [np.median(path[in_bin == i]) if n else np.nan for i, n in enumerate(n_true)]
+    with plt.rc_context({"font.size": 18}):
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ax2 = ax.twinx()
+        handles = [ax.stairs(100 * recall, edges, color="#1f77b4", linewidth=2, baseline=None, label="Recall"),
+                   ax2.stairs(velocity, edges, color="#ff7f0e", linewidth=2, baseline=None, label="Velocity")]
+        ax.set(xlabel="Linearity (Displacement / Path length)", ylabel="Recall (%)", ylim=(0, 70), xlim=(1.0, 0.8),
+               xticks=[0.8, 0.85, 0.9, 0.95, 1.0])
+        ax.tick_params(axis="x", pad=12)
+        ax2.set(ylabel="Median particle velocity\n(voxels/frame)", ylim=(0, 60))
+        ax.legend(handles=handles, loc="center right", frameon=False, fontsize="small", handlelength=1.2,
+                  borderpad=0.2, labelspacing=0.3)
+        fig.tight_layout()
+        save_figure(fig, OUT_DIR, "fig11_linearity")
+
+
+def error_figures(scores):
+    """Figs 10 and S3: velocity and angular error of the matched tracks against the true velocity."""
+    speeds, velocities = [], []
+    for method in ("CTracks", "RDL"):
+        s = scores[method]
+        speeds.append((s.true_speed[s.true_index], s.speed[s.index]))
+        velocities.append((s.true_velocity[s.true_index], s.velocity[s.index]))
+    save_figure(plot_abs_velocity_errors(*speeds), OUT_DIR, "fig10_abs_velocity_error")
+    save_figure(plot_angle_err(*velocities, tolerance=TOLERANCE), OUT_DIR, "si_angular_error")
+
+
+def position_error_figure(scores, true_tracks, tracks):
+    """Fig. S4: position error against the deviation of the true path from its least-squares straight line, for CTracks.
+    Both are split into the components parallel and perpendicular to the beam (which rotates with the projections) and
+    along the rotation axis, and averaged over the rotation (root mean square). The numbers are given for RDL too."""
+    angle = np.linspace(0, 2 * np.pi, NUM_TIMES)
+    zero, one = np.zeros(NUM_TIMES), np.ones(NUM_TIMES)
+    components = {"Parallel to beam": ("tab:red", np.stack([-np.sin(angle), np.cos(angle), zero], axis=1)),
+                  "Perpendicular to beam": ("tab:blue", np.stack([np.cos(angle), np.sin(angle), zero], axis=1)),
+                  "Along rotation axis": ("tab:green", np.stack([zero, zero, one], axis=1))}
+    line_basis = np.linalg.qr(np.stack([one, np.linspace(-0.5, 0.5, NUM_TIMES)], axis=1))[0]
+    rms = lambda vectors, direction: np.sqrt(((vectors * direction).sum(axis=2) ** 2).mean(axis=1))
+    lines = ["Position error by deviation of the true path from a straight line (voxels; medians per bin)"]
+    with plt.rc_context({"font.size": 14}):
+        fig, ax = plt.subplots(figsize=(7.5, 5.5))
+        for method, s in scores.items():
+            true = np.concatenate(true_tracks)[s.true_index]
+            straight = np.einsum("ti,si,nsk->ntk", line_basis, line_basis, true, optimize=True)
+            error = np.concatenate(tracks[method])[s.index] - true
+            for name, (colour, direction) in components.items():
+                deviation, size = rms(true - straight, direction), rms(error, direction)
+                in_bin = np.digitize(deviation, DEVIATION_BINS) - 1
+                bins = [in_bin == i for i in range(len(DEVIATION_BINS) - 1) if (in_bin == i).sum() >= 30]
+                x, y = [np.median(deviation[k]) for k in bins], [np.median(size[k]) for k in bins]
+                lines.append(f"  {method} {name.lower()}: " + ", ".join(f"{a:.2f}: {b:.2f}" for a, b in zip(x, y)))
+                if method == "CTracks":
+                    ax.plot(x, y, "-o", color=colour, lw=2, ms=6, label=name)
+        ax.plot([0, 1.1], [0, 1.1], ":", color="0.5", lw=1.5)
+        ax.legend(fontsize=11, loc="upper left", title="Position component", title_fontsize=11, alignment="left")
+        ax.set(xlim=(0, 1.1), ylim=(0, None), xlabel="Deviation of the true path from a straight line (voxels)",
+               ylabel="Position error, per component (voxels)")
+        ax.grid(alpha=0.3)
+        fig.tight_layout()
+        save_figure(fig, OUT_DIR, "si_position_error")
+    return lines
+
+
+def tolerance_figure(true_tracks, tracks):
+    """Fig. S5: fitted recall curves at other matching tolerances."""
+    lines, handles = ["Matching tolerance"], {method: [] for method in tracks}
+    with plt.rc_context(FIGURE_STYLE):
+        fig, ax = plt.subplots(figsize=(6, 4.2), constrained_layout=True)
+        for tolerance, shades in TOLERANCE_SHADES.items():
+            v50 = {}
+            for method, colour in shades.items():
+                score = Score(true_tracks, tracks[method], tolerance)
+                v50[method] = draw_fit(ax, score, colour, MARKERS[method])
+                handles[method].append(Line2D([], [], color=colour, lw=2, marker=MARKERS[method], ms=6, mec="k", mew=0.6,
+                                              label=f"{tolerance:g} voxel{'' if tolerance == 1 else 's'}, "
+                                                    f"$v_{{50}}$ = {v50[method]:.1f}"))
+                lines.append(f"  {tolerance:g} voxels, {method}: {score.summary()}")
+            lines.append(f"  {tolerance:g} voxels, v50 ratio {v50['CTracks'] / v50['RDL']:.2f}")
+        ax.set(xlim=(0, MAX_PLOT_VELOCITY), ylim=(0, 80), xlabel="Velocity magnitude (voxels/frame)", ylabel="Recall (%)")
+        legend_by_method(ax, handles)
+        save_figure(fig, OUT_DIR, "si_tolerance_curve")
+    return lines
+
+
+def load_confidence():
+    """Per reconstructed track, in the order of the scores: fitted attenuation (CTracks) or brightness (RDL)."""
+    attenuation = [np.load(os.path.join(SIM_DIR, "ctracks_trajectories", f"params_rot{i}.npy"),
+                           allow_pickle=True).item()["reconstruction"][1][1].ravel() for i in ROTATIONS]
+    detections = pd.read_csv(RDL_CSV).iloc[1:]
+    detections = pd.concat([detections.loc[detections.frame == i, ["particle", "frame"]] for i in ROTATIONS])
+    brightness = pd.read_csv(RDL_TRAJECTORIES_CSV)[["particle", "frame", "mass"]].drop_duplicates(["particle", "frame"])
+    return {"RDL": detections.merge(brightness, how="left")["mass"].to_numpy(), "CTracks": np.concatenate(attenuation)}
+
+
+def best_threshold(score, confidence):
+    """The threshold on `confidence` with the highest F1."""
+    def f1(threshold):
+        keep = confidence >= threshold
+        r, p = (score.correct & keep).sum() / len(score.found), score.precision(keep)
+        return 2 * r * p / (r + p)
+    return max(np.unique(np.quantile(confidence[score.counted], np.linspace(0, 0.98, 200))), key=f1)
+
+
+def precision_figure(scores, confidence):
+    """Fig. S6: precision against reconstructed velocity, for all tracks and for those above the best threshold."""
+    centres = (PRECISION_BINS[:-1] + PRECISION_BINS[1:]) / 2
+    lines, handles = ["Precision by reconstructed velocity"], {}
+    with plt.rc_context(FIGURE_STYLE):
+        fig, ax = plt.subplots(figsize=(6, 4.2), constrained_layout=True)
+        for method, s in scores.items():
+            above = confidence[method] >= best_threshold(s, confidence[method])
+            lines.append(f"  {method} above the threshold: recall {(s.correct & above).sum() / len(s.found):.3f}, "
+                         f"precision {s.precision(above):.3f}")
+            handles[method] = []
+            for name, keep, line, width, face in (("all tracks", True, "-", 2, COLOURS[method]),
+                                                  ("above threshold", above, "--", 1.4, "white")):
+                bins = [s.counted & keep & in_band(s.speed, *b) for b in zip(PRECISION_BINS[:-1], PRECISION_BINS[1:])]
+                n = np.array([k.sum() for k in bins])
+                shown = n >= MIN_RECONSTRUCTED
+                p = np.array([s.precision(k) for k, show in zip(bins, shown) if show])
+                style = dict(color=COLOURS[method], marker=MARKERS[method], ls=line, lw=width, ms=6, mfc=face, mec="k",
+                             mew=0.6)
+                ax.errorbar(centres[shown], 100 * p, yerr=100 * np.sqrt(p * (1 - p) / n[shown]), elinewidth=0.8,
+                            zorder=4, **style)
+                handles[method].append(Line2D([], [], label=name, **style))
+                lines.append(f"  {method} {name}: " + ", ".join(
+                    f"{low:g}-{high:g}: {100 * x:.0f}%" for low, high, x in
+                    zip(PRECISION_BINS[:-1][shown], PRECISION_BINS[1:][shown], p)))
+        ax.set(xlim=(0, MAX_PLOT_VELOCITY), ylim=(0, 102), xlabel="Reconstructed velocity magnitude (voxels/frame)",
+               ylabel="Precision (%)")
+        legend_by_method(ax, handles)
+        save_figure(fig, OUT_DIR, "si_precision_velocity")
+    return lines
+
+
+def false_track_numbers(score, attenuation, true_tracks, ctracks):
+    """What the false CTracks tracks at 20-25 voxels/frame are (SI S11): close to a true path, which is then often
+    curved, or at the lower bound of the attenuation."""
+    times = np.linspace(0, NUM_TIMES - 1, 12).astype(int)   # those of the matching
+    distance, nearest_linearity = [], []
+    for true, found in zip(true_tracks, ctracks):
+        d = np.stack([np.linalg.norm(track - true[:, times], axis=2).mean(axis=1) for track in found[:, times]])
+        distance.append(d.min(axis=1))
+        nearest_linearity.append(linearity(true)[0][d.argmin(axis=1)])
+    distance, nearest_linearity = np.concatenate(distance), np.concatenate(nearest_linearity)
+    false = score.counted & ~score.correct & in_band(score.speed, 20, 25)
+    near = false & (distance < NEAR_MISS)
+    at_bound = attenuation < 1.01 * attenuation.min()
+    return [f"False CTracks tracks at 20-25 voxels/frame: {near.sum() / false.sum():.2f} within {NEAR_MISS:g} voxels of a "
+            f"true path, of which {(nearest_linearity[near] < 0.975).mean():.2f} with linearity below 0.975; "
+            f"{at_bound[false].mean():.2f} at the lower attenuation bound (correct tracks at any velocity "
+            f"{at_bound[score.correct].mean():.3f})"]
+
+
+# ============================================================================
+# Extra runs
+# ============================================================================
+
+def score_run(folder, rotations=ROTATIONS):
+    """Tracks and Score of an extra run, over the rotations that it completed."""
+    rotations = [i for i in rotations
+                 if os.path.exists(os.path.join(folder, "ctracks_trajectories", f"params_rot{i}.npy"))]
+    tracks = load_ctracks(folder, rotations)
+    return tracks, Score(load_gt_rotations(GROUND_TRUTH, rotations), tracks)
+
+
+def merge_runs(runs):
+    """Per rotation, the tracks of the first run plus those of each later run that match none of the tracks so far."""
+    merged = []
+    for rotation in zip(*runs):
+        kept = rotation[0]
+        for tracks in rotation[1:]:
+            duplicates, _ = match_tracks_curve(tracks, kept, tolerance=TOLERANCE)
+            kept = np.concatenate([kept, np.delete(tracks, duplicates, axis=0)])
+        merged.append(kept)
+    return merged
+
+
+def repeat_numbers(tracks, scores, true_tracks):
+    """Merged result of the repeated runs, and how far two runs agree on the particles that both find (SI S11)."""
+    merged, first = Score(true_tracks, merge_runs(tracks)), scores[0]
+    differences, errors, overlap = [], [], []
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        a, b = scores[a], scores[b]
+        both, in_a, in_b = np.intersect1d(a.true_index, b.true_index, return_indices=True)
+        velocity = a.velocity[a.index[in_a]]
+        differences.append(np.linalg.norm(velocity - b.velocity[b.index[in_b]], axis=1))
+        errors.append(np.linalg.norm(velocity - a.true_velocity[both], axis=1))
+        overlap.append(len(both) / (a.found | b.found).sum())
+    return [f"Merged result of {len(tracks)} runs: recall {merged.recall():.3f}, precision {merged.precision():.3f}; "
+            "recall by true velocity, one run -> merged: " +
+            by_band(first.true_speed, VELOCITY_BANDS, lambda k: f"{first.recall(k):.2f} -> {merged.recall(k):.2f}"),
+            f"Two runs: {np.mean(overlap):.2f} of the particles found by either are found by both; their velocities differ "
+            f"by a median of {np.median(np.concatenate(differences)):.2f} (90th percentile "
+            f"{np.percentile(np.concatenate(differences), 90):.2f}), median error to the truth "
+            f"{np.median(np.concatenate(errors)):.2f}"]
+
+
+# ============================================================================
+# Steps
+# ============================================================================
+
+def main_run():
+    """numbers.txt and the figures of the main run."""
+    true_tracks = load_gt_rotations(GROUND_TRUTH, ROTATIONS)
+    tracks = {"RDL": load_rdl(), "CTracks": load_ctracks(SIM_DIR)}
+    scores = {method: Score(true_tracks, tracks[method]) for method in tracks}
+    confidence = load_confidence()
+
+    recall_figure(scores)
+    error_figures(scores)
+    linearity_figure(scores["CTracks"], true_tracks)
+    write_lines(OUT_DIR, "numbers.txt",
+                detection_numbers(scores, true_tracks, tracks) + velocity_error_numbers(scores) +
+                persistence_numbers(scores["CTracks"], true_tracks) +
+                recall_by_condition_numbers(scores["CTracks"], true_tracks) +
+                interstitial_velocity_numbers(true_tracks) +
+                position_error_figure(scores, true_tracks, tracks) + tolerance_figure(true_tracks, tracks) +
+                precision_figure(scores, confidence) +
+                false_track_numbers(scores["CTracks"], confidence["CTracks"], true_tracks, tracks["CTracks"]))
+
+
+def extra_runs():
+    """extra_runs.txt: Table S1, the repeated runs and the confidence interval of the v50 ratio."""
+    true_tracks = load_gt_rotations(GROUND_TRUTH, ROTATIONS)
+    tracks, scores = {}, {}
+    for run in dict.fromkeys([*TABLE_S1_RUNS, *REPEATS]):
+        tracks[run], scores[run] = score_run(os.path.join(EXTRA_RUNS_DIR, run))
+    lines = ["Table S1, with the recall by true velocity"]
+    for run in scores:
+        s = scores[run]
+        lines += [f"  {TABLE_S1_RUNS.get(run, 'repeat')} ({run}): {s.summary()}",
+                  "    " + by_band(s.true_speed, VELOCITY_BANDS, lambda k: f"{s.recall(k):.2f}")]
+    for run, name in COR_TRIAL_RUNS.items():
+        _, s = score_run(os.path.join(EXTRA_RUNS_DIR, run), rotations=(1, 2))
+        lines.append(f"  trial over two rotations, centre of rotation {name}: recall {s.recall():.3f}")
+    merged = REPEATS[:NUM_MERGED]
+    lines += repeat_numbers([tracks[run] for run in merged], [scores[run] for run in merged], true_tracks)
+    lines += detection_limit_ratios({run: scores[run] for run in merged}, Score(true_tracks, load_rdl()))
+    write_lines(OUT_DIR, "extra_runs.txt", lines)
+
+
+STEPS = {"main_run": main_run, "extra_runs": extra_runs}
 
 if __name__ == "__main__":
-    main()
+    for step in RUN_STEPS:
+        STEPS[step]()

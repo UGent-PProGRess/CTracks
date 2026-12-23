@@ -36,7 +36,7 @@ save_results = True
 generate_reference = False
 
 # ---------------------------------------------------------------------------
-# Data root - change this if CTracksSubmissionData is moved or mounted under a
+# Data root - change this if Data\Published\CTracks paper1 (Zenodo) is moved or mounted under a
 # different drive/path (e.g. moving to a new PC).
 # ---------------------------------------------------------------------------
 DATA_ROOT = "J:\\"
@@ -67,54 +67,57 @@ DATASETS = {
         vertical_centre=474.503, horizontal_centre=280,
         roi_height=slice(int((948 - 500) // 2), int((948 + 500) // 2)),
         roi_width=slice(80, 480),
-        mask_file=os.path.join(DATA_ROOT, r'CTracksSubmissionData\Processed results\Experimental\Porous glass\segmentation.tif'),
+        mask_file=os.path.join(DATA_ROOT, r'Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\segmentation.tif'),
         recon_name="recon_60nlmin",
         scan_fmt='scan_%s.tif',
-        scan_folder_full=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Raw data\Experimental\Porous glass\60nlmin"),
-        velocity_max=(5, 5, 10),
+        scan_folder_full=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Raw data\Experimental\Porous glass\60nlmin"),
+        velocity_max=(7.5, 7.5, 10),
         flow_line_projections=list(range(0, 160)) + list(range(445, 535)),
         centre_of_rotation=278.99,
         total_scan_rotations=90,
-        scan_folder_base=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Porous glass\60nlmin"),
+        scan_folder_base=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\60nlmin"),
         projection_averaging=1,
-        scan_folder_ref=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Porous glass\60nlmin\background_projections"),
+        scan_folder_ref=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\60nlmin\background_projections"),
     ),
     "180nlmin": dict(
         height=948, proj_per_rot=850, width=560, sod=18.3, sdd=450,
         vertical_centre=474.503, horizontal_centre=280,
         roi_height=slice(int((948 - 500) // 2), int((948 + 500) // 2)),
         roi_width=slice(80, 480),
-        mask_file=os.path.join(DATA_ROOT, r'CTracksSubmissionData\Processed results\Experimental\Porous glass\segmentation.tif'),
+        mask_file=os.path.join(DATA_ROOT, r'Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\segmentation.tif'),
         recon_name="recon_180nlmin",
         scan_fmt='180nlmin_%s.tif',
-        scan_folder_full=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Raw data\Experimental\Porous glass\180nlmin"),
+        scan_folder_full=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Raw data\Experimental\Porous glass\180nlmin"),
         velocity_max=(7.5, 7.5, 15),
         flow_line_projections=list(range(0, 160)) + list(range(445, 535)),
         centre_of_rotation=279.12,
         total_scan_rotations=60,
-        scan_folder_base=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Porous glass\180nlmin"),
+        scan_folder_base=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\180nlmin"),
         projection_averaging=1,
-        scan_folder_ref=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Porous glass\180nlmin\background_projections"),
+        scan_folder_ref=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\180nlmin\background_projections"),
     ),
     "1ulmin": dict(
         height=948, proj_per_rot=850, width=560, sod=18.3, sdd=450,
         vertical_centre=474.503, horizontal_centre=280,
         roi_height=slice(int((948 - 500) // 2), int((948 + 500) // 2)),
         roi_width=slice(80, 480),
-        mask_file=os.path.join(DATA_ROOT, r'CTracksSubmissionData\Processed results\Experimental\Porous glass\segmentation.tif'),
+        mask_file=os.path.join(DATA_ROOT, r'Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\segmentation.tif'),
         recon_name="recon_1ulmin",
         scan_fmt='1ulmin_%s.tif',
-        scan_folder_full=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Raw data\Experimental\Porous glass\1ulmin"),
+        scan_folder_full=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Raw data\Experimental\Porous glass\1ulmin"),
         velocity_max=(25, 25, 50),
         flow_line_projections=list(range(0, 160)) + list(range(445, 535)),
         centre_of_rotation=278.74,
         total_scan_rotations=20,
-        scan_folder_base=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Porous glass\1ulmin"),
+        scan_folder_base=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\1ulmin"),
         projection_averaging=1,
-        scan_folder_ref=os.path.join(DATA_ROOT, r"CTracksSubmissionData\Processed results\Experimental\Porous glass\1ulmin\background_projections"),
+        scan_folder_ref=os.path.join(DATA_ROOT, r"Data\Published\CTracks paper1 (Zenodo)\Processed results\Experimental\Porous glass\1ulmin\background_projections"),
     ),
 }
 ACTIVE_DATASET = "180nlmin"
+OUTPUT_FOLDER = None   # None: the dataset's scan_folder_base
+SEED = None            # numpy and torch seed; None: unseeded
+FRAMES = None          # (first, stop): reconstruct frames first to stop - 1; None: all frames
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +180,11 @@ total_scan_rotations = cfg["total_scan_rotations"]
 scan_folder_base = cfg["scan_folder_base"]
 projection_averaging = cfg["projection_averaging"]
 scan_folder_ref = cfg["scan_folder_ref"]
+
+scan_folder_base = OUTPUT_FOLDER or scan_folder_base
+if SEED is not None:
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
 
 # ---------------------------------------------------------------------------
 # Sinogram parameters passed to the CT reconstruction (built from the active
@@ -303,8 +311,9 @@ def main():
          ('noise', CTNoise(background_type="gaussian"))  # noise values estimated later
          ]))
     pore_mask.init_pore_mask([component_particles])
+    pore_mask.slim()
 
-    recon_rot_range = range(0, total_scan_rotations)
+    recon_rot_range = range(*FRAMES) if FRAMES else range(0, total_scan_rotations)
     for i in recon_rot_range:
         print(f"Tracking frame {i}")
         sinogram_dyn = dl.CTDatasetOnDisk((scan_folder_dyn, scan_fmt),
@@ -368,6 +377,9 @@ def main():
         ct_sample_recon.to(device)  # PL moves back to cpu after iteration
 
         print("Center of rotation:", ct_sample_recon.trajectory.centre_of_rotation)
+        print(f"frame {i}: particles {len(ct_sample_recon.projectors.particles.track_model.control_points)}, "
+              f"GPU allocated {torch.cuda.memory_allocated() / 2**30:.1f} GB, peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB, "
+              f"reserved {torch.cuda.memory_reserved() / 2**30:.1f} GB", flush=True)
         print("Saving result trajectories and projections")
 
         if save_results:

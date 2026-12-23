@@ -16,6 +16,12 @@ CTracks tracks tracer particles through dynamic micro-CT scans to recover fluid 
 
 Archived on Zenodo: [![DOI](https://zenodo.org/badge/1366402682.svg)](https://doi.org/10.5281/zenodo.22712231)
 
+# Reproducing the paper
+
+The data are on Zenodo: [capillary](https://doi.org/10.5281/zenodo.22675888), [porous glass](https://doi.org/10.5281/zenodo.22662746) and [simulation](https://doi.org/10.5281/zenodo.22675822).
+[`scripts/particle_tracking/data_analysis/README.md`](scripts/particle_tracking/data_analysis/README.md) explains how to reproduce the numbers and figures from them.
+The `recon_*.py` scripts repeat the reconstructions. Set the data paths at the top of each script first.
+
 # Usage
 
 After installation (see below), create a python script in the folder scripts/ and run it.
@@ -145,3 +151,6 @@ It also saves a plot comparing the reconstructed and theoretical velocity profil
 `tests/test_ctracks/output/`. This one is a deeper confidence check, not a routine
 install check - the installation test above is enough for everyday use.
 
+# Licence
+
+MIT, see [`LICENSE`](LICENSE).

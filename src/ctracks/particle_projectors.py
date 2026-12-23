@@ -89,8 +89,8 @@ class ParticleCTSimulation(CTModule):
         align_grid = (template_grid + offset_grid)
     
         # Normalize to [-1, 1]
-        align_grid[..., 0] /= (v_patch_len / 2)  # ((patch_rad - (patch_rad - 1)) - 1) / 2 = patch_rad
-        align_grid[..., 1] /= (u_patch_len / 2)
+        align_grid[..., 0] /= (max(v_patch_len - 1, 1) / 2)  # align_corners=True: offsets -r..r span P - 1 pixels
+        align_grid[..., 1] /= (max(u_patch_len - 1, 1) / 2)
     
         # Reshape for grid_sample: [N, H, W, 2]
         align_grid = align_grid.view(num_particles * num_angles, v_patch_len, u_patch_len, 2)

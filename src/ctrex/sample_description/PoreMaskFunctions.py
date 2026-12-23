@@ -196,6 +196,29 @@ class PoreMaskFunctions:
 
         return edge_particles
 
+    def find_deep_detections(self, track_params, depth):
+        """Flags particles (N particles, M points, xyz) with any point more than `depth` voxels
+        inside grain (trilinear lookup of `distance_map`: grain voxel -> distance to the nearest
+        pore voxel, 0 in pore). `depth` 0 is close to `find_edge_detections(edge_range=1)`."""
+        q = (track_params[..., :3] - mask_roi_offset(self)).reshape(-1, 3)
+        D, H, W = self.distance_map.shape
+        grid = torch.stack([2 * q[:, 0] / (W - 1) - 1, 2 * q[:, 1] / (H - 1) - 1,
+                            2 * q[:, 2] / (D - 1) - 1], dim=-1).reshape(1, -1, 1, 1, 3).float()
+        dist = torch.nn.functional.grid_sample(self.distance_map[None, None].float(), grid, mode="bilinear",
+                                               padding_mode="border", align_corners=True)
+        return (dist.reshape(track_params.shape[:-1]) > depth).any(dim=-1)
+
+    def slim(self):
+        """Cuts the GPU memory of the maps built by `calc_distance_map` (about 64 B per voxel) without changing
+        their values: `nearest_coords` is dropped (nothing reads it once `boundary_mask` is built), the distance
+        maps become float32 and the `boundary_mask` correction vectors int16 (offsets fit). Call it again after
+        every `init_pore_mask`, which rebuilds the full maps."""
+        self.nearest_coords = None
+        self.distance_map = self.distance_map.float()
+        self.distance_map_pore2grain = self.distance_map_pore2grain.float()
+        self.boundary_mask = self.boundary_mask.to(torch.int16)
+        torch.cuda.empty_cache()
+
     def random_nonzero(self, num_particles):
         """Draws `num_particles` random pore-space (mask value True) voxel centers (xyz) from
         within `self.voi`, without replacement."""

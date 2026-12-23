@@ -209,7 +209,17 @@ class SphereShape(ShapeModel):
         attenuations_mm = torch.reshape(attenuations, (-1, 1, 1, 1)) / 10  # (N_particles, 1, 1, 1)
         # Todo: fine grid with sample_rate and bin
     
-        intersection_lengths = 2*torch.sqrt(torch.clamp(projected_radii**2 - u_grid**2 - v_grid**2, 1e-20))
+        supersample = getattr(self, "supersample", 1)
+        if supersample > 1:   # pixel-area integration: the mean chord over supersample^2 points per pixel
+            offsets = (torch.arange(supersample, device=u_grid.device, dtype=u_grid.dtype) + 0.5) / supersample - 0.5
+            intersection_lengths = 0
+            for dv in offsets:
+                for du in offsets:
+                    intersection_lengths = intersection_lengths + 2 * torch.sqrt(torch.clamp(
+                        projected_radii**2 - (u_grid + du)**2 - (v_grid + dv)**2, 1e-20))
+            intersection_lengths = intersection_lengths / supersample**2
+        else:
+            intersection_lengths = 2*torch.sqrt(torch.clamp(projected_radii**2 - u_grid**2 - v_grid**2, 1e-20))
         sinogram = attenuations_mm * intersection_lengths  # shape: (N_particles, N_angles, N_v, N_u)
         projection_offsets = v_particles, u_particles
         return sinogram, projection_offsets
