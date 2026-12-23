@@ -18,7 +18,7 @@ Archived on Zenodo: [![DOI](https://zenodo.org/badge/1366402682.svg)](https://do
 
 # Reproducing the paper
 
-The data are on Zenodo: [capillary](https://doi.org/10.5281/zenodo.22675888), [porous glass](https://doi.org/10.5281/zenodo.22662746) and [simulation](https://doi.org/10.5281/zenodo.22675822).
+The data are on Zenodo: [capillary](https://doi.org/10.5281/zenodo.22675887), [porous glass](https://doi.org/10.5281/zenodo.22662745) and [simulation](https://doi.org/10.5281/zenodo.22675821).
 [`scripts/particle_tracking/data_analysis/README.md`](scripts/particle_tracking/data_analysis/README.md) explains how to reproduce the numbers and figures from them.
 The `recon_*.py` scripts repeat the reconstructions. Set the data paths at the top of each script first.
 
